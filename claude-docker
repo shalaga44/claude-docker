@@ -139,11 +139,60 @@ if [[ $# -gt 0 && -d "$1" ]]; then
   shift
 fi
 
-case "$PROJECT" in
-  /|"$HOME"|/Applications|/System|/Library|/usr|/opt|/Volumes|"$HOME/Library"|"$HOME/Documents"|"$HOME/Desktop")
-    echo "Refusing to mount '$PROJECT' — cd into a specific project first." >&2
-    exit 1 ;;
-esac
+is_blocked_root() {
+  case "$1" in
+    /|"$HOME"|/Applications|/System|/Library|/usr|/opt|/Volumes|"$HOME/Library"|"$HOME/Documents"|"$HOME/Desktop") return 0 ;;
+  esac
+  return 1
+}
+
+if is_blocked_root "$PROJECT"; then
+  echo "Refusing to mount '$PROJECT' — cd into a specific project first." >&2
+  exit 1
+fi
+
+EXTRA_MOUNTS=()
+PASS_ARGS=()
+add_extra_dir() {
+  local spec="$1" mode=ro host
+  case "$spec" in
+    *:rw) mode=rw; spec="${spec%:rw}" ;;
+    *:ro) spec="${spec%:ro}" ;;
+  esac
+  [[ -d "$spec" ]] || return 1
+  host="$(cd "$spec" && pwd -P)"
+  if is_blocked_root "$host"; then
+    echo "Refusing to mount '$host' — too broad. Pick a specific folder." >&2
+    exit 1
+  fi
+  if [[ "$host" == *[:,]* ]]; then
+    echo "Can't mount '$host' (name contains ':' or ',')." >&2
+    exit 1
+  fi
+  EXTRA_MOUNTS+=(-v "$host:/mnt/host$host:$mode")
+  PASS_ARGS+=("/mnt/host$host")
+  echo "claude-docker: mounted $host at /mnt/host$host ($mode)" >&2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --add-dir)
+      PASS_ARGS+=(--add-dir)
+      shift
+      while [[ $# -gt 0 ]] && add_extra_dir "$1"; do shift; done ;;
+    --add-dir=*)
+      PASS_ARGS+=(--add-dir)
+      if ! add_extra_dir "${1#--add-dir=}"; then
+        echo "claude-docker: --add-dir: '${1#--add-dir=}' is not a directory." >&2
+        exit 1
+      fi
+      shift ;;
+    *)
+      PASS_ARGS+=("$1")
+      shift ;;
+  esac
+done
+set -- ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 
 check_docker
 ensure_image || exit 1
@@ -277,6 +326,7 @@ exec docker run -it --rm \
   --name "$NAME" \
   --hostname "$NAME" \
   -v "$PROJECT":/workspace \
+  ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
   ${HIDE_ARGS[@]+"${HIDE_ARGS[@]}"} \
   ${SHELL_ARGS[@]+"${SHELL_ARGS[@]}"} \
   -v "$VOLUME":/home/claude/.claude-config \

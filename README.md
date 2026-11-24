@@ -29,6 +29,15 @@ The first run builds the image and asks you to log in. After that it just starts
 
 Anything you add is passed to Claude, e.g. `claude-docker -p "explain this repo"`.
 
+## Give Claude another folder
+
+```sh
+claude-docker --add-dir ~/.claude/projects
+claude-docker --add-dir ~/notes:rw ~/docs
+```
+
+The folders are mounted into the container (read-only unless you add `:rw`) and passed to Claude's `--add-dir`. Secret hiding only applies to the project folder.
+
 ## Install tools in the container
 
 The image only has the basics. Add what you need:

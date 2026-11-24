@@ -172,6 +172,53 @@ foreach ($b in $blocked) {
     if ($ProjectTrim -ieq $b) { Fail "Refusing to mount '$Project' - cd into a specific project first." }
 }
 
+$ExtraMounts = New-Object 'System.Collections.Generic.List[string]'
+$PassArgs = New-Object 'System.Collections.Generic.List[string]'
+
+function Add-ExtraDir([string]$spec) {
+    $readOnly = $true
+    if ($spec -match ':rw$') { $readOnly = $false; $spec = $spec.Substring(0, $spec.Length - 3) }
+    elseif ($spec -match ':ro$') { $spec = $spec.Substring(0, $spec.Length - 3) }
+    if (-not (Test-Path -LiteralPath $spec -PathType Container)) { return $false }
+    $hostPath = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $spec).ProviderPath).TrimEnd('\')
+    if ($hostPath -notmatch '^[A-Za-z]:\\') {
+        Fail "claude-docker: can't mount '$hostPath' (only drive-letter paths are supported)."
+    }
+    $rootOfDrive = [IO.Path]::GetPathRoot($hostPath).TrimEnd('\')
+    if ($hostPath -ieq $rootOfDrive -or ($blocked | Where-Object { $hostPath -ieq $_ })) {
+        Fail "Refusing to mount '$hostPath' - too broad. Pick a specific folder."
+    }
+    if ($hostPath.Contains(',')) { Fail "claude-docker: can't mount '$hostPath' (name contains ',')." }
+    $containerPath = '/mnt/host/' + $hostPath.Substring(0, 1).ToLower() + $hostPath.Substring(2).Replace('\', '/')
+    $opts = "type=bind,source=$hostPath,target=$containerPath"
+    if ($readOnly) { $opts += ',readonly' }
+    $ExtraMounts.Add('--mount')
+    $ExtraMounts.Add($opts)
+    $PassArgs.Add($containerPath)
+    $mode = if ($readOnly) { 'ro' } else { 'rw' }
+    Note "claude-docker: mounted $hostPath at $containerPath ($mode)"
+    return $true
+}
+
+$inArgs = @($Rest)
+$i = 0
+while ($i -lt $inArgs.Count) {
+    $a = [string]$inArgs[$i]
+    if ($a -eq '--add-dir') {
+        $PassArgs.Add('--add-dir')
+        $i++
+        while ($i -lt $inArgs.Count -and (Add-ExtraDir ([string]$inArgs[$i]))) { $i++ }
+    } elseif ($a.StartsWith('--add-dir=')) {
+        $PassArgs.Add('--add-dir')
+        if (-not (Add-ExtraDir $a.Substring(10))) { Fail "claude-docker: --add-dir: '$($a.Substring(10))' is not a directory." }
+        $i++
+    } else {
+        $PassArgs.Add($a)
+        $i++
+    }
+}
+$Rest = @($PassArgs)
+
 Assert-Docker
 if (-not (Initialize-Image $false)) { exit 1 }
 
@@ -353,6 +400,7 @@ if ($running) { $name = "$name-$PID" }
 
 $runArgs = New-Object 'System.Collections.Generic.List[string]'
 $runArgs.AddRange([string[]]@('run', '-it', '--rm', '--name', $name, '--hostname', $name, '-v', "${Project}:/workspace"))
+$runArgs.AddRange($ExtraMounts)
 $runArgs.AddRange($HideArgs)
 if ($env:CLAUDE_DOCKER_SHELL) { $runArgs.AddRange([string[]]@('--entrypoint', 'bash')) }
 $runArgs.AddRange([string[]]@('-v', "${Volume}:/home/claude/.claude-config"))
