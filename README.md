@@ -29,6 +29,24 @@ The first run builds the image and asks you to log in. After that it just starts
 
 Anything you add is passed to Claude, e.g. `claude-docker -p "explain this repo"`.
 
+## Install tools in the container
+
+Keep it for good (added to the image):
+
+```sh
+claude-docker install apt-get install -y default-jdk-headless
+claude-docker install npx playwright install --with-deps chromium
+```
+
+Just for the session that's running (use a second terminal in the same project):
+
+```sh
+claude-docker exec apt install -y default-jdk
+claude-docker exec bash
+```
+
+`claude-docker install` shows what you've added. `claude-docker install --clear` removes it all.
+
 ## Hide secrets
 
 Add deny rules to your project's `.claude/settings.json`:

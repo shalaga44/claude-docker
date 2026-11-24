@@ -3,6 +3,135 @@ set -euo pipefail
 
 IMAGE="${CLAUDE_DOCKER_IMAGE:-claude-code}"
 VOLUME="${CLAUDE_DOCKER_VOLUME:-claude-code-config}"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-docker"
+SETUP_FILE="$CONF_DIR/setup.sh"
+
+sha() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi
+}
+
+container_name() {
+  local base
+  base="$(basename "$1" | tr -c 'A-Za-z0-9_.-\n' '-' | sed 's/^[^A-Za-z0-9]*//')"
+  echo "claude-${base:-project}"
+}
+
+check_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "claude-docker: docker not found. Install Docker Desktop (or Docker Engine) and retry." >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "claude-docker: Docker isn't running (or isn't reachable). Start Docker Desktop and retry." >&2
+    exit 1
+  fi
+}
+
+ensure_image() {
+  local verbose="${1:-}"
+  [[ -n "${CLAUDE_DOCKER_IMAGE:-}" ]] && return 0
+
+  local src dir script_dir want have ctx rc
+  src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  script_dir="$(cd -P "$(dirname "$src")" && pwd)"
+
+  if [[ ! -f "$script_dir/Dockerfile" ]]; then
+    echo "claude-docker: no Dockerfile next to the script ($script_dir)." >&2
+    exit 1
+  fi
+  want="$({ cat "$script_dir/Dockerfile"; echo "$(id -u):$(id -g)"; cat "$SETUP_FILE" 2>/dev/null || true; } | sha | cut -c1-16)"
+  have="$(docker image inspect -f '{{index .Config.Labels "claude-docker.sha"}}' "$IMAGE" 2>/dev/null || true)"
+
+  if [[ -z "${CLAUDE_DOCKER_REBUILD:-}" && "$have" == "$want" ]]; then
+    return 0
+  fi
+
+  if [[ -z "$have" ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "claude-docker: image '$IMAGE' not found — building it (first run takes a minute)..." >&2
+  else
+    echo "claude-docker: rebuilding image '$IMAGE'..." >&2
+  fi
+
+  ctx="$(mktemp -d)"
+  cp "$script_dir/Dockerfile" "$ctx/Dockerfile"
+  if [[ -f "$SETUP_FILE" ]]; then cp "$SETUP_FILE" "$ctx/setup.sh"; else : > "$ctx/setup.sh"; fi
+
+  rc=0
+  if [[ -n "$verbose" ]]; then
+    docker build \
+      --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \
+      --label "claude-docker.sha=$want" \
+      -t "$IMAGE" "$ctx" >&2 || rc=$?
+  else
+    docker build -q \
+      --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \
+      --label "claude-docker.sha=$want" \
+      -t "$IMAGE" "$ctx" >/dev/null || rc=$?
+  fi
+  rm -rf -- "${ctx:?}"
+
+  if [[ "$rc" -ne 0 ]]; then
+    echo "claude-docker: image build failed. Saved setup commands: $SETUP_FILE (see: claude-docker install, claude-docker install --clear)." >&2
+  fi
+  return "$rc"
+}
+
+case "${1:-}" in
+  install)
+    shift
+    if [[ -n "${CLAUDE_DOCKER_IMAGE:-}" ]]; then
+      echo "claude-docker: 'install' only works with the built-in image (unset CLAUDE_DOCKER_IMAGE)." >&2
+      exit 1
+    fi
+    mkdir -p "$CONF_DIR"
+    if [[ $# -eq 0 ]]; then
+      if [[ -s "$SETUP_FILE" ]]; then
+        cat "$SETUP_FILE"
+      else
+        echo "Nothing installed yet. Example: claude-docker install apt-get install -y default-jdk-headless"
+      fi
+      exit 0
+    fi
+    if [[ "$1" == "--clear" ]]; then
+      rm -f "$SETUP_FILE"
+      echo "Cleared. The image is rebuilt without them on the next launch."
+      exit 0
+    fi
+    check_docker
+    prev=""
+    [[ -f "$SETUP_FILE" ]] && prev="$(cat "$SETUP_FILE")"
+    printf '%s\n' "$*" >> "$SETUP_FILE"
+    echo "claude-docker: adding to the image: $*" >&2
+    if ! ensure_image verbose; then
+      if [[ -n "$prev" ]]; then printf '%s\n' "$prev" > "$SETUP_FILE"; else rm -f "$SETUP_FILE"; fi
+      echo "claude-docker: that command failed during the build, so it was not saved." >&2
+      exit 1
+    fi
+    echo "claude-docker: done — it's now part of the image." >&2
+    exit 0 ;;
+
+  exec)
+    shift
+    check_docker
+    name="$(container_name "$PWD")"
+    cid="$(docker ps --format '{{.Names}}' | grep -E "^${name}(-[0-9]+)?\$" | head -1 || true)"
+    if [[ -z "$cid" ]]; then
+      echo "claude-docker: no running session for $PWD. Start 'claude-docker' here in another terminal first." >&2
+      exit 1
+    fi
+    tty=(-i)
+    [[ -t 0 && -t 1 ]] && tty=(-it)
+    [[ $# -eq 0 ]] && set -- bash
+    if [[ "$1" == apt || "$1" == apt-get ]]; then
+      docker exec -u root "$cid" apt-get update -qq >/dev/null
+    fi
+    exec docker exec "${tty[@]}" -u root "$cid" "$@" ;;
+esac
 
 PROJECT="$PWD"
 if [[ $# -gt 0 && -d "$1" ]]; then
@@ -16,42 +145,8 @@ case "$PROJECT" in
     exit 1 ;;
 esac
 
-if ! docker info >/dev/null 2>&1; then
-  echo "claude-docker: Docker isn't running (or isn't reachable). Start Docker Desktop and retry." >&2
-  exit 1
-fi
-
-if [[ -z "${CLAUDE_DOCKER_IMAGE:-}" ]]; then
-  SRC="${BASH_SOURCE[0]}"
-  while [[ -L "$SRC" ]]; do
-    DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
-    SRC="$(readlink "$SRC")"
-    [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
-  done
-  SCRIPT_DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
-
-  if [[ ! -f "$SCRIPT_DIR/Dockerfile" ]]; then
-    echo "claude-docker: no Dockerfile next to the script ($SCRIPT_DIR)." >&2
-    exit 1
-  fi
-  WANT="$({ cat "$SCRIPT_DIR/Dockerfile"; echo "$(id -u):$(id -g)"; } | shasum -a 256 | cut -c1-16)"
-  HAVE="$(docker image inspect -f '{{index .Config.Labels "claude-docker.sha"}}' "$IMAGE" 2>/dev/null || true)"
-
-  if [[ -n "${CLAUDE_DOCKER_REBUILD:-}" || "$HAVE" != "$WANT" ]]; then
-    if [[ -z "$HAVE" ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-      echo "claude-docker: image '$IMAGE' not found — building it (first run takes a minute)..." >&2
-    else
-      echo "claude-docker: rebuilding image '$IMAGE'..." >&2
-    fi
-    docker build -q \
-      --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \
-      --label "claude-docker.sha=$WANT" \
-      -t "$IMAGE" "$SCRIPT_DIR" >/dev/null || {
-        echo "claude-docker: image build failed (re-run without -q: docker build -t $IMAGE $SCRIPT_DIR)." >&2
-        exit 1
-      }
-  fi
-fi
+check_docker
+ensure_image || exit 1
 
 ENV_ARGS=()
 [[ -n "${ANTHROPIC_API_KEY:-}" ]] && ENV_ARGS+=(-e ANTHROPIC_API_KEY)
@@ -173,8 +268,7 @@ fi
 SHELL_ARGS=()
 [[ -n "${CLAUDE_DOCKER_SHELL:-}" ]] && SHELL_ARGS+=(--entrypoint bash)
 
-BASE="$(basename "$PROJECT" | tr -c 'A-Za-z0-9_.-\n' '-' | sed 's/^[^A-Za-z0-9]*//')"
-NAME="claude-${BASE:-project}"
+NAME="$(container_name "$PROJECT")"
 if docker ps -q --filter "name=^${NAME}\$" | grep -q .; then
   NAME="${NAME}-$$"
 fi

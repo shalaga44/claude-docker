@@ -12,8 +12,144 @@ function Invoke-DockerQuiet {
 
 $Image  = if ($env:CLAUDE_DOCKER_IMAGE)  { $env:CLAUDE_DOCKER_IMAGE }  else { 'claude-code' }
 $Volume = if ($env:CLAUDE_DOCKER_VOLUME) { $env:CLAUDE_DOCKER_VOLUME } else { 'claude-code-config' }
+$ConfDir = Join-Path $env:APPDATA 'claude-docker'
+$SetupFile = Join-Path $ConfDir 'setup.sh'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+
+function Get-ContainerName([string]$path) {
+    $leaf = [IO.Path]::GetFileName($path.TrimEnd('\'))
+    $base = ($leaf -replace '[^A-Za-z0-9_.-]', '-') -replace '^[^A-Za-z0-9]+', ''
+    if (-not $base) { $base = 'project' }
+    return "claude-$base"
+}
+
+function Assert-Docker {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Fail 'claude-docker: docker not found. Install Docker Desktop and retry.'
+    }
+    $null = Invoke-DockerQuiet info
+    if ($LASTEXITCODE -ne 0) {
+        Fail "claude-docker: Docker isn't running (or isn't reachable). Start Docker Desktop and retry."
+    }
+}
+
+function Read-Setup {
+    if (Test-Path -LiteralPath $SetupFile) { return [IO.File]::ReadAllText($SetupFile) }
+    return ''
+}
+
+function Write-Setup([string]$text) {
+    New-Item -ItemType Directory -Path $ConfDir -Force | Out-Null
+    [IO.File]::WriteAllText($SetupFile, $text.Replace("`r`n", "`n"), $Utf8NoBom)
+}
+
+function Initialize-Image([bool]$Verbose) {
+    if ($env:CLAUDE_DOCKER_IMAGE) { return $true }
+    $dockerfile = Join-Path $PSScriptRoot 'Dockerfile'
+    if (-not (Test-Path -LiteralPath $dockerfile)) {
+        Fail "claude-docker: no Dockerfile next to the script ($PSScriptRoot)."
+    }
+    $setup = Read-Setup
+    $dfText = [IO.File]::ReadAllText($dockerfile)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($dfText + "`n" + $setup))
+    $want = (($bytes | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 16)
+
+    $have = ''
+    $labelsJson = Invoke-DockerQuiet image inspect --format '{{json .Config.Labels}}' $Image
+    $exists = ($LASTEXITCODE -eq 0)
+    if ($exists -and $labelsJson) {
+        $labels = ([string]$labelsJson) | ConvertFrom-Json
+        if ($labels -and $labels.PSObject.Properties['claude-docker.sha']) {
+            $have = [string]$labels.'claude-docker.sha'
+        }
+    }
+    if (-not $env:CLAUDE_DOCKER_REBUILD -and $have -eq $want) { return $true }
+
+    if (-not $exists) {
+        Note "claude-docker: image '$Image' not found - building it (first run takes a minute)..."
+    } else {
+        Note "claude-docker: rebuilding image '$Image'..."
+    }
+
+    $tmp = [IO.Path]::GetTempPath()
+    $ctx = Join-Path $tmp ('claude-docker-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $ctx | Out-Null
+    Copy-Item -LiteralPath $dockerfile -Destination (Join-Path $ctx 'Dockerfile')
+    [IO.File]::WriteAllText((Join-Path $ctx 'setup.sh'), $setup, $Utf8NoBom)
+
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    if ($Verbose) {
+        & docker build --label "claude-docker.sha=$want" -t $Image $ctx | Out-Host
+    } else {
+        & docker build -q --label "claude-docker.sha=$want" -t $Image $ctx | Out-Null
+    }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+
+    if ($ctx.StartsWith($tmp, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $ctx)) {
+        Remove-Item -LiteralPath $ctx -Recurse -Force
+    }
+    if ($code -ne 0) {
+        Note "claude-docker: image build failed. Saved setup commands: $SetupFile (see: claude-docker install, claude-docker install --clear)."
+        return $false
+    }
+    return $true
+}
 
 $Rest = @($args)
+
+if ($Rest.Count -gt 0 -and $Rest[0] -ceq 'install') {
+    $cmd = @($Rest | Select-Object -Skip 1)
+    if ($env:CLAUDE_DOCKER_IMAGE) {
+        Fail "claude-docker: 'install' only works with the built-in image (unset CLAUDE_DOCKER_IMAGE)."
+    }
+    if ($cmd.Count -eq 0) {
+        $current = Read-Setup
+        if ($current) { Write-Host $current.TrimEnd() }
+        else { Write-Host 'Nothing installed yet. Example: claude-docker install apt-get install -y default-jdk-headless' }
+        exit 0
+    }
+    if ($cmd[0] -eq '--clear') {
+        if (Test-Path -LiteralPath $SetupFile) { Remove-Item -LiteralPath $SetupFile }
+        Write-Host 'Cleared. The image is rebuilt without them on the next launch.'
+        exit 0
+    }
+    Assert-Docker
+    $prevText = Read-Setup
+    $line = ($cmd -join ' ')
+    Write-Setup ($prevText + $line + "`n")
+    Note "claude-docker: adding to the image: $line"
+    if (-not (Initialize-Image $true)) {
+        if ($prevText) { Write-Setup $prevText }
+        elseif (Test-Path -LiteralPath $SetupFile) { Remove-Item -LiteralPath $SetupFile }
+        Fail 'claude-docker: that command failed during the build, so it was not saved.'
+    }
+    Note "claude-docker: done - it's now part of the image."
+    exit 0
+}
+
+if ($Rest.Count -gt 0 -and $Rest[0] -ceq 'exec') {
+    $cmd = @($Rest | Select-Object -Skip 1)
+    Assert-Docker
+    $name = Get-ContainerName ((Get-Location).ProviderPath)
+    $names = @(Invoke-DockerQuiet ps --format '{{.Names}}')
+    $cid = $names | Where-Object { $_ -match ('^' + [regex]::Escape($name) + '(-[0-9]+)?$') } | Select-Object -First 1
+    if (-not $cid) {
+        Fail "claude-docker: no running session for $((Get-Location).ProviderPath). Start 'claude-docker' here in another terminal first."
+    }
+    if ($cmd.Count -eq 0) { $cmd = @('bash') }
+    $ttyFlag = if ([Console]::IsInputRedirected) { '-i' } else { '-it' }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    if ($cmd[0] -eq 'apt' -or $cmd[0] -eq 'apt-get') {
+        & docker exec -u root $cid apt-get update -qq | Out-Null
+    }
+    & docker exec $ttyFlag -u root $cid @cmd
+    exit $LASTEXITCODE
+}
+
 $Project = (Get-Location).ProviderPath
 if ($Rest.Count -gt 0 -and (Test-Path -LiteralPath ([string]$Rest[0]) -PathType Container)) {
     $Project = (Resolve-Path -LiteralPath ([string]$Rest[0])).ProviderPath
@@ -36,47 +172,8 @@ foreach ($b in $blocked) {
     if ($ProjectTrim -ieq $b) { Fail "Refusing to mount '$Project' - cd into a specific project first." }
 }
 
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Fail 'claude-docker: docker not found. Install Docker Desktop and retry.'
-}
-$null = Invoke-DockerQuiet info
-if ($LASTEXITCODE -ne 0) {
-    Fail "claude-docker: Docker isn't running (or isn't reachable). Start Docker Desktop and retry."
-}
-
-if (-not $env:CLAUDE_DOCKER_IMAGE) {
-    $dockerfile = Join-Path $PSScriptRoot 'Dockerfile'
-    if (-not (Test-Path -LiteralPath $dockerfile)) {
-        Fail "claude-docker: no Dockerfile next to the script ($PSScriptRoot)."
-    }
-    $want = (Get-FileHash -LiteralPath $dockerfile -Algorithm SHA256).Hash.Substring(0, 16).ToLower()
-
-    $have = ''
-    $labelsJson = Invoke-DockerQuiet image inspect --format '{{json .Config.Labels}}' $Image
-    $exists = ($LASTEXITCODE -eq 0)
-    if ($exists -and $labelsJson) {
-        $labels = ([string]$labelsJson) | ConvertFrom-Json
-        if ($labels -and $labels.PSObject.Properties['claude-docker.sha']) {
-            $have = [string]$labels.'claude-docker.sha'
-        }
-    }
-
-    if ($env:CLAUDE_DOCKER_REBUILD -or $have -ne $want) {
-        if (-not $exists) {
-            Note "claude-docker: image '$Image' not found - building it (first run takes a minute)..."
-        } else {
-            Note "claude-docker: rebuilding image '$Image'..."
-        }
-        $prev = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & docker build -q --label "claude-docker.sha=$want" -t $Image $PSScriptRoot | Out-Null
-        $code = $LASTEXITCODE
-        $ErrorActionPreference = $prev
-        if ($code -ne 0) {
-            Fail "claude-docker: image build failed (re-run without -q: docker build -t $Image `"$PSScriptRoot`")."
-        }
-    }
-}
+Assert-Docker
+if (-not (Initialize-Image $false)) { exit 1 }
 
 $HideArgs = New-Object 'System.Collections.Generic.List[string]'
 $HideDirs = New-Object 'System.Collections.Generic.List[string]'
@@ -250,9 +347,7 @@ if (-not $env:CLAUDE_DOCKER_NO_HIDE) {
     Note "claude-docker: $rulesRead Read-deny rule(s) -> hiding $hiddenFiles file(s) and $hiddenDirs dir(s) from the container."
 }
 
-$base = ([IO.Path]::GetFileName($ProjectTrim) -replace '[^A-Za-z0-9_.-]', '-') -replace '^[^A-Za-z0-9]+', ''
-if (-not $base) { $base = 'project' }
-$name = "claude-$base"
+$name = Get-ContainerName $ProjectTrim
 $running = Invoke-DockerQuiet ps -q --filter ('name=^' + $name + '$')
 if ($running) { $name = "$name-$PID" }
 
