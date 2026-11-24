@@ -7,13 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN npm install -g @anthropic-ai/claude-code
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-COPY setup.sh /tmp/setup.sh
-RUN mkdir -p /opt/ms-playwright \
-    && if [ -s /tmp/setup.sh ]; then apt-get update && DEBIAN_FRONTEND=noninteractive bash -eux /tmp/setup.sh; fi \
-    && chmod -R a+rX /opt/ms-playwright \
-    && rm -rf /var/lib/apt/lists/* /tmp/setup.sh
-
 ARG UID=1000
 ARG GID=1000
 RUN set -eux; \
@@ -22,6 +15,11 @@ RUN set -eux; \
     useradd -m -u "${UID}" -g "${GID}" -s /bin/bash claude; \
     mkdir -p /workspace /home/claude/.claude-config; \
     chown -R "${UID}:${GID}" /workspace /home/claude
+
+COPY setup.sh /tmp/setup.sh
+RUN if [ -s /tmp/setup.sh ]; then apt-get update && DEBIAN_FRONTEND=noninteractive bash -eux /tmp/setup.sh; fi \
+    && chown -R "${UID}:${GID}" /home/claude \
+    && rm -rf /var/lib/apt/lists/* /tmp/setup.sh
 
 USER claude
 WORKDIR /workspace

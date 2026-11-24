@@ -31,21 +31,28 @@ Anything you add is passed to Claude, e.g. `claude-docker -p "explain this repo"
 
 ## Install tools in the container
 
-Keep it for good (added to the image):
+The image only has the basics. Add what you need:
+
+Java:
 
 ```sh
 claude-docker install apt-get install -y default-jdk-headless
-claude-docker install npx playwright install --with-deps chromium
 ```
 
-Just for the session that's running (use a second terminal in the same project):
+Playwright:
+
+```sh
+claude-docker install npx playwright install-deps chromium
+claude-docker install runuser -u claude -- npx playwright install chromium
+```
+
+These are saved, so they're there every time you start. `claude-docker install` lists what you've added, and `claude-docker install --clear` removes it all.
+
+To try something in the session that's already running (second terminal, same project), without saving it:
 
 ```sh
 claude-docker exec apt install -y default-jdk
-claude-docker exec bash
 ```
-
-`claude-docker install` shows what you've added. `claude-docker install --clear` removes it all.
 
 ## Hide secrets
 
