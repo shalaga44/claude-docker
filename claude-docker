@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE="${CLAUDE_DOCKER_IMAGE:-claude-code}"
+VOLUME="${CLAUDE_DOCKER_VOLUME:-claude-code-config}"
+
+PROJECT="$PWD"
+if [[ $# -gt 0 && -d "$1" ]]; then
+  PROJECT="$(cd "$1" && pwd -P)"
+  shift
+fi
+
+case "$PROJECT" in
+  /|"$HOME"|/Applications|/System|/Library|/usr|/opt|/Volumes|"$HOME/Library"|"$HOME/Documents"|"$HOME/Desktop")
+    echo "Refusing to mount '$PROJECT' — cd into a specific project first." >&2
+    exit 1 ;;
+esac
+
+if ! docker info >/dev/null 2>&1; then
+  echo "claude-docker: Docker isn't running (or isn't reachable). Start Docker Desktop and retry." >&2
+  exit 1
+fi
+
+if [[ -z "${CLAUDE_DOCKER_IMAGE:-}" ]]; then
+  SRC="${BASH_SOURCE[0]}"
+  while [[ -L "$SRC" ]]; do
+    DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+    SRC="$(readlink "$SRC")"
+    [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
+  done
+  SCRIPT_DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+
+  if [[ ! -f "$SCRIPT_DIR/Dockerfile" ]]; then
+    echo "claude-docker: no Dockerfile next to the script ($SCRIPT_DIR)." >&2
+    exit 1
+  fi
+  WANT="$({ cat "$SCRIPT_DIR/Dockerfile"; echo "$(id -u):$(id -g)"; } | shasum -a 256 | cut -c1-16)"
+  HAVE="$(docker image inspect -f '{{index .Config.Labels "claude-docker.sha"}}' "$IMAGE" 2>/dev/null || true)"
+
+  if [[ -n "${CLAUDE_DOCKER_REBUILD:-}" || "$HAVE" != "$WANT" ]]; then
+    if [[ -z "$HAVE" ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+      echo "claude-docker: image '$IMAGE' not found — building it (first run takes a minute)..." >&2
+    else
+      echo "claude-docker: rebuilding image '$IMAGE'..." >&2
+    fi
+    docker build -q \
+      --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \
+      --label "claude-docker.sha=$WANT" \
+      -t "$IMAGE" "$SCRIPT_DIR" >/dev/null || {
+        echo "claude-docker: image build failed (re-run without -q: docker build -t $IMAGE $SCRIPT_DIR)." >&2
+        exit 1
+      }
+  fi
+fi
+
+ENV_ARGS=()
+[[ -n "${ANTHROPIC_API_KEY:-}" ]] && ENV_ARGS+=(-e ANTHROPIC_API_KEY)
+
+HIDE_ARGS=()
+HIDE_DIRS=()
+HIDE_FILES=()
+SEEN=$'\n'
+rules_read=0
+
+add_hide() {
+  local abs="$1" rel
+  rel="${abs#"$PROJECT"/}"
+  [[ "$rel" == "$abs" || -z "$rel" ]] && return 0
+  if [[ "$rel" == *[:,]* ]]; then
+    echo "claude-docker: can't hide '$rel' (name contains ':' or ','). Rename it or set CLAUDE_DOCKER_NO_HIDE=1." >&2
+    exit 1
+  fi
+  case "$SEEN" in *$'\n'"$rel"$'\n'*) return 0 ;; esac
+  SEEN+="$rel"$'\n'
+  if [[ -L "$abs" ]]; then
+    echo "claude-docker: skipping symlink '$rel' (can't safely hide a symlink)." >&2
+  elif [[ -d "$abs" ]]; then
+    HIDE_DIRS+=("$rel")
+  elif [[ -f "$abs" ]]; then
+    HIDE_FILES+=("$rel")
+  fi
+  return 0
+}
+
+find_match() {
+  local f
+  while IFS= read -r -d '' f; do
+    add_hide "$f"
+  done < <(find "$PROJECT" \
+      \( -name node_modules -o -name .git -o -name Pods -o -name DerivedData -o -name .gradle \) -prune -o \
+      \( "$@" \) -type f -print0)
+}
+
+hide_pattern() {
+  local pat="$1" rest m
+  pat="${pat#./}"
+  case "$pat" in
+    /*|"~"*)
+      echo "claude-docker: skipping '$pat' (outside the project)." >&2
+      return 0 ;;
+  esac
+  pat="${pat%/}"; pat="${pat%/\*\*}"; pat="${pat%/}"
+  if [[ -z "$pat" || "$pat" == *..* ]]; then
+    return 0
+  fi
+  if [[ "$pat" == '**/'* ]]; then
+    rest="${pat#\*\*/}"
+    if [[ "$rest" != */* ]]; then
+      find_match -name "$rest"
+    else
+      find_match -path "$PROJECT/${rest//\*\*/*}" -o -path "$PROJECT/*/${rest//\*\*/*}"
+    fi
+  elif [[ "$pat" == *'**'* ]]; then
+    find_match -path "$PROJECT/${pat//\*\*/*}"
+  else
+    for m in "$PROJECT"/$pat; do
+      if [[ -e "$m" || -L "$m" ]]; then add_hide "$m"; fi
+    done
+  fi
+  return 0
+}
+
+if [[ -z "${CLAUDE_DOCKER_NO_HIDE:-}" ]]; then
+  for sf in "$PROJECT/.claude/settings.json" \
+            "$PROJECT/.claude/settings.local.json" \
+            "$HOME/.claude/settings.json"; do
+    [[ -f "$sf" ]] || continue
+    if ! command -v jq >/dev/null 2>&1; then
+      echo "claude-docker: jq is required to read $sf (brew install jq), or set CLAUDE_DOCKER_NO_HIDE=1." >&2
+      exit 1
+    fi
+    if ! patterns="$(jq -r '(.permissions.deny // [])[]
+          | select(type == "string" and startswith("Read(") and endswith(")"))
+          | .[5:-1]' "$sf")"; then
+      echo "claude-docker: couldn't parse $sf — refusing to start without knowing your deny rules." >&2
+      exit 1
+    fi
+    while IFS= read -r p; do
+      if [[ -n "$p" ]]; then
+        hide_pattern "$p"
+        rules_read=$((rules_read + 1))
+      fi
+    done <<< "$patterns"
+    case "$sf" in "$PROJECT"/.claude/*)
+      HIDE_ARGS+=(-v "$sf:/workspace/.claude/$(basename "$sf"):ro") ;;
+    esac
+  done
+
+  hidden_dirs=0
+  hidden_files=0
+  for d in ${HIDE_DIRS[@]+"${HIDE_DIRS[@]}"}; do
+    skip=
+    for o in ${HIDE_DIRS[@]+"${HIDE_DIRS[@]}"}; do
+      [[ "$d" != "$o" && "$d" == "$o"/* ]] && skip=1
+    done
+    [[ -n "$skip" ]] && continue
+    HIDE_ARGS+=(--tmpfs "/workspace/$d:ro")
+    hidden_dirs=$((hidden_dirs + 1))
+  done
+  for f in ${HIDE_FILES[@]+"${HIDE_FILES[@]}"}; do
+    skip=
+    for o in ${HIDE_DIRS[@]+"${HIDE_DIRS[@]}"}; do
+      [[ "$f" == "$o"/* ]] && skip=1
+    done
+    [[ -n "$skip" ]] && continue
+    HIDE_ARGS+=(-v "/dev/null:/workspace/$f:ro")
+    hidden_files=$((hidden_files + 1))
+  done
+
+  echo "claude-docker: $rules_read Read-deny rule(s) -> hiding $hidden_files file(s) and $hidden_dirs dir(s) from the container." >&2
+fi
+
+SHELL_ARGS=()
+[[ -n "${CLAUDE_DOCKER_SHELL:-}" ]] && SHELL_ARGS+=(--entrypoint bash)
+
+BASE="$(basename "$PROJECT" | tr -c 'A-Za-z0-9_.-\n' '-' | sed 's/^[^A-Za-z0-9]*//')"
+NAME="claude-${BASE:-project}"
+if docker ps -q --filter "name=^${NAME}\$" | grep -q .; then
+  NAME="${NAME}-$$"
+fi
+
+exec docker run -it --rm \
+  --name "$NAME" \
+  --hostname "$NAME" \
+  -v "$PROJECT":/workspace \
+  ${HIDE_ARGS[@]+"${HIDE_ARGS[@]}"} \
+  ${SHELL_ARGS[@]+"${SHELL_ARGS[@]}"} \
+  -v "$VOLUME":/home/claude/.claude-config \
+  ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
+  "$IMAGE" "$@"
